@@ -16,6 +16,7 @@
     pytest -q tests/test_pipeline.py
 """
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -627,3 +628,92 @@ def test_requirements_are_split():
     assert "pytest" not in prod
     assert "telethon" in prod and "aiohttp" in prod
     assert "pytest" in dev
+
+
+# ===========================================================================
+# تشخیصِ «روبیکا از خارج ایران جواب نمی‌دهد» + پروکسی
+# ===========================================================================
+
+def test_proxy_constant_is_read_from_env(monkeypatch):
+    import importlib
+    monkeypatch.setenv("RUBIKA_PROXY", "http://127.0.0.1:8080")
+    importlib.reload(app)
+    assert app.RUBIKA_PROXY == "http://127.0.0.1:8080"
+    monkeypatch.delenv("RUBIKA_PROXY", raising=False)
+    importlib.reload(app)
+    assert app.RUBIKA_PROXY == ""
+
+
+@pytest.mark.asyncio
+async def test_make_rubika_session_without_proxy(monkeypatch):
+    monkeypatch.setattr(app, "RUBIKA_PROXY", "")
+    session = app.make_rubika_session()
+    assert session._default_proxy is None
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_make_rubika_session_with_http_proxy(monkeypatch):
+    monkeypatch.setattr(app, "RUBIKA_PROXY", "http://127.0.0.1:8080")
+    session = app.make_rubika_session()
+    assert str(session._default_proxy) == "http://127.0.0.1:8080"
+    await session.close()
+
+
+def test_proxy_password_is_masked_in_logs():
+    raw = "http://user:secretpass@host:8080"
+    masked = app.re.sub(r"//[^@]*@", "//***@", raw)
+    assert "secretpass" not in masked
+    assert masked == "http://***@host:8080"
+
+
+@pytest.mark.asyncio
+async def test_preflight_reports_unreachable_without_proxy(monkeypatch):
+    """درخواست timeout → پیام فارسیِ واضح درباره‌ی «خارج از ایران بودن»."""
+
+    class TimeoutSession:
+        def post(self, *a, **k):
+            raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(app, "RUBIKA_PROXY", "")
+    msg = await app.rubika_preflight(TimeoutSession())
+    assert msg is not None
+    assert "timeout" in msg
+    assert "RUBIKA_PROXY" in msg, "پیام باید راه‌حل را بگوید"
+
+
+@pytest.mark.asyncio
+async def test_preflight_returns_none_when_reachable(monkeypatch):
+    class OkResp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def read(self):
+            return b'{"status":"INVALID_TOKEN"}'
+
+    class OkSession:
+        def post(self, *a, **k):
+            return OkResp()
+
+    assert await app.rubika_preflight(OkSession()) is None
+
+
+@pytest.mark.asyncio
+async def test_network_error_mentions_proxy_when_unset(monkeypatch):
+    """خطای شبکه در call() باید راه‌حل پروکسی را پیشنهاد بدهد."""
+    monkeypatch.setattr(app, "RUBIKA_PROXY", "")
+    monkeypatch.setattr(app, "RB_RETRIES", 1)
+
+    class BadSession:
+        def post(self, *a, **k):
+            raise app.aiohttp.ServerTimeoutError("boom")
+
+    api = app.RubikaBotAPI("token", BadSession())
+    with pytest.raises(app.RubikaError) as err:
+        await api.call("getMe")
+    assert "RUBIKA_PROXY" in str(err.value)

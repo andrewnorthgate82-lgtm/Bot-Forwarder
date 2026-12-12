@@ -83,6 +83,12 @@ RB_FILE_LIMIT = 50 * 1024 * 1024    # ۵۰ مگابایت برای بقیه ان
 RB_METADATA_MAX_PARTS = 30    # حداکثر قطعه فرمت‌دهی که روبیکا می‌پذیرد
 
 RB_RETRIES = 4                # تعداد تلاش برای خطاهای موقت روبیکا
+# روبیکا درخواست‌های خارج از ایران را معمولاً بی‌پاسخ می‌گذارد (timeout).
+# اگر سرور شما در ایران نیست، یک پروکسی/تانل با خروجی ایران اینجا بدهید:
+#   RUBIKA_PROXY=http://127.0.0.1:8080        یا
+#   RUBIKA_PROXY=socks5://127.0.0.1:1080      یا (با نام کاربری)
+#   RUBIKA_PROXY=http://user:pass@host:port
+RUBIKA_PROXY = os.getenv("RUBIKA_PROXY", "").strip()
 TG_FLOOD_RETRIES = 3          # چند بار منتظر FloodWait بمانیم
 
 FETCH_LIMIT = 100             # حداکثر پیام مبدأ در هر اجرا (برای جلوگیری از اجرای طولانی)
@@ -980,6 +986,38 @@ TRANSIENT_STATUS_CODES = {
 }
 
 
+def make_rubika_session() -> aiohttp.ClientSession:
+    """
+    یک ClientSession برای روبیکا می‌سازد (با پروکسی، اگر RUBIKA_PROXY تنظیم شده باشد).
+
+    ⚠️ چرا پروکسی لازم می‌شود؟
+    -------------
+    سرورهای روبیکا معمولاً به درخواست‌هایی که از **خارج ایران** می‌آیند
+    هیچ پاسخی نمی‌دهند: اتصال TCP برقرار می‌شود یا می‌شود و بعد
+    ``ConnectionTimeoutError`` می‌گیریم. GitHub Actions در آمریکا/اروپا اجرا می‌شود،
+    پس بدون یک «راه خروج ایرانی» (پروکسی/تانل) روبیکا جواب نمی‌دهد.
+
+    پشتیبانی از http/https و socks5 (اگر ``aiohttp-socks`` نصب باشد).
+    """
+    if not RUBIKA_PROXY:
+        return aiohttp.ClientSession()
+
+    log.info("🌐 [روبیکا] استفاده از پروکسی: %s", re.sub(r"//[^@]*@", "//***@", RUBIKA_PROXY))
+
+    if RUBIKA_PROXY.lower().startswith("socks"):
+        try:
+            from aiohttp_socks import ProxyConnector  # type: ignore
+        except ImportError:  # pragma: no cover
+            log.error(
+                "❌ پروکسی socks نیاز به بسته‌ی aiohttp-socks دارد. "
+                "یا از پروکسی http استفاده کنید یا aiohttp-socks را نصب کنید."
+            )
+            raise
+        return aiohttp.ClientSession(connector=ProxyConnector.from_url(RUBIKA_PROXY))
+
+    return aiohttp.ClientSession(proxy=RUBIKA_PROXY)
+
+
 class RubikaBotAPI:
     """
     کلاینت کوچک برای API رسمی روبیکا.
@@ -1015,7 +1053,20 @@ class RubikaBotAPI:
                     status_code = resp.status
                     raw = await resp.text()
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                last_error = RubikaError(method, f"خطای شبکه: {exc.__class__.__name__}: {exc}", transient=True)
+                unreachable = isinstance(
+                    exc, (asyncio.TimeoutError, aiohttp.ServerTimeoutError,
+                          aiohttp.ConnectionTimeoutError, aiohttp.ClientConnectorError)
+                    if hasattr(aiohttp, "ConnectionTimeoutError") else
+                    (asyncio.TimeoutError, aiohttp.ServerTimeoutError)
+                )
+                detail = f"خطای شبکه: {exc.__class__.__name__}: {exc}"
+                if unreachable and not RUBIKA_PROXY:
+                    detail += (
+                        " | ❗ سرور روبیکا به درخواست‌های خارج از ایران پاسخ نمی‌دهد. "
+                        "اگر این برنامه روی GitHub Actions (خارج ایران) اجرا می‌شود، "
+                        "باید RUBIKA_PROXY را روی یک پروکسی/تانل با خروجی ایران تنظیم کنید."
+                    )
+                last_error = RubikaError(method, detail, transient=True)
                 log.warning("⚠️ [روبیکا] %s — تلاش %s/%s", last_error, attempt, RB_RETRIES)
                 await asyncio.sleep(min(2 ** attempt, 20))
                 continue
@@ -1093,10 +1144,16 @@ class RubikaBotAPI:
             content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
             try:
                 timeout = aiohttp.ClientTimeout(total=600, connect=30)
+                # آدرس آپلود از خود روبیکا می‌آید؛ اگر پروکسی تنظیم شده باشد،
+                # آپلود هم باید از همان مسیر (خروجی ایران) برود.
+                proxy_kw = {} if not RUBIKA_PROXY or RUBIKA_PROXY.lower().startswith("socks") \
+                    else {"proxy": RUBIKA_PROXY}
                 with open(path, "rb") as fh:
                     form = aiohttp.FormData()
                     form.add_field("file", fh, filename=filename, content_type=content_type)
-                    async with self._session.post(upload_url, data=form, timeout=timeout) as resp:
+                    async with self._session.post(
+                        upload_url, data=form, timeout=timeout, **proxy_kw
+                    ) as resp:
                         status_code = resp.status
                         raw = await resp.text()
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
@@ -1783,6 +1840,57 @@ def make_rubika_deliver(dest: RubikaDestination):
 # ۱۱) خودآزمایی (self-test) — بدون ارسال هیچ پیامی
 # =============================================================================
 
+def _looks_unreachable(exc: BaseException) -> bool:
+    """آیا این خطا یعنی «به سرور نرسیدیم» (نه اینکه سرور جواب رد داد)؟"""
+    if isinstance(exc, asyncio.TimeoutError):
+        return True
+    unreachable_types = tuple(
+        t for t in (
+            getattr(aiohttp, "ServerTimeoutError", None),
+            getattr(aiohttp, "ConnectionTimeoutError", None),
+            getattr(aiohttp, "SocketTimeoutError", None),
+            getattr(aiohttp, "ClientConnectorError", None),
+        ) if t is not None
+    )
+    if isinstance(exc, unreachable_types):
+        return True
+    text = f"{exc.__class__.__name__}: {exc}".lower()
+    return any(w in text for w in ("timeout", "timed out", "connection reset", "eof", "closed"))
+
+
+async def rubika_preflight(session: aiohttp.ClientSession) -> Optional[str]:
+    """
+    قبل از هر کاری چک می‌کند که «آیا اصلاً می‌شود به botapi.rubika.ir وصل شد؟»
+
+    اگر نه (مثلاً سرور خارج از ایران است)، پیام فارسیِ روشن برمی‌گرداند تا
+    کاربر بداند مشکل «توکن» نیست، بلکه «مسیر شبکه» است.
+
+    این کار باعث می‌شود self-test در چند ثانیه شکست بخورد، نه ۵ دقیقه.
+    """
+    timeout = aiohttp.ClientTimeout(total=15, connect=10)
+    try:
+        async with session.post(
+            f"{RubikaBotAPI.BASE}/preflight/getMe", json={}, timeout=timeout
+        ) as resp:
+            await resp.read()
+            return None
+    except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+        # فقط «نرسیدن به سرور» را گزارش می‌کنیم؛ خطاهای دیگر (مثلاً توکن)
+        # را می‌گذاریم مرحله‌ی بعد با پیام دقیق‌تر نشان بدهد.
+        if not _looks_unreachable(exc):
+            return None
+    except Exception:
+        return None
+
+    return (
+        "به سرور روبیکا (botapi.rubika.ir) دسترسی نداریم: درخواست‌ها timeout می‌شوند. "
+        "این یعنی سروری که برنامه روی آن اجرا می‌شود نمی‌تواند به روبیکا وصل شود "
+        "(روبیکا به IPهای خارج از ایران پاسخ نمی‌دهد). "
+        "توکن و کانال شما احتمالاً درست هستند. "
+        "راه‌حل: یک پروکسی/تانل با خروجی ایران بسازید و RUBIKA_PROXY را تنظیم کنید."
+    )
+
+
 async def run_self_test(cfg: Config) -> int:
     log.info("🔍 شروع خودآزمایی (هیچ پیامی ارسال نمی‌شود)...")
     problems = 0
@@ -1815,7 +1923,16 @@ async def run_self_test(cfg: Config) -> int:
     finally:
         await client.disconnect()
 
-    async with aiohttp.ClientSession() as session:
+    async with make_rubika_session() as session:
+        reachable = await rubika_preflight(session)
+        if reachable:
+            problems += 1
+            log.error("=" * 78)
+            log.error("❌ روبیکا: %s", reachable)
+            log.error("=" * 78)
+            log.error("⚠️ خودآزمایی با %s مشکل تمام شد. پیام‌های بالا را بخوانید.", problems)
+            return 1
+
         api = RubikaBotAPI(cfg.rubika_token, session)
         try:
             me = await api.get_me()
@@ -1932,7 +2049,7 @@ async def amain() -> int:
 
         # --- مقصد ۲: روبیکا --------------------------------------------------
         try:
-            async with aiohttp.ClientSession() as session:
+            async with make_rubika_session() as session:
                 api = RubikaBotAPI(cfg.rubika_token, session)
                 rb_dest = RubikaDestination(api, cfg.rubika_channel, client)
                 rb_deliver = make_rubika_deliver(rb_dest)
